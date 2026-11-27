@@ -882,9 +882,11 @@ class BatchFakeExec(FakeExec):
     def __init__(self):
         super().__init__()
         self.batches: list[list[str]] = []
+        self.batch_timeouts: list[float | None] = []
 
     def run_batch(self, commands, *, timeout=None):
         self.batches.append(list(commands))
+        self.batch_timeouts.append(timeout)
         return [self.run(c) for c in commands]
 
 
@@ -912,6 +914,7 @@ def test_observe_batch_one_invocation_squeue_plus_triples():
     )
     reports = b.observe_batch([h1, h2])
     assert len(fake.batches) == 1  # ONE remote invocation for everything
+    assert fake.batch_timeouts[0] is not None and fake.batch_timeouts[0] > 0
     assert "omnirun-train-abc123,omnirun-other-def456" in fake.batches[0][0]
     assert reports[0].status == JobStatus.RUNNING
     # gone from squeue + no durable result = positive death evidence
@@ -928,3 +931,13 @@ def test_observe_batch_durable_result_outranks_squeue_absence():
     )
     reports = make_backend(fake).observe_batch([make_status_handle()])
     assert reports[0].status == JobStatus.SUCCEEDED
+
+
+def test_observe_batch_failed_squeue_is_not_evidence_of_worker_loss():
+    from omnirun.backends.base import BackendUnreachable
+
+    fake = BatchFakeExec()
+    fake.add(r"squeue --me -h -n", returncode=1, stderr="controller unavailable")
+    fake.add(r"result\.json", stdout=derive_stdout(exists=False))
+    with pytest.raises(BackendUnreachable, match="controller unavailable"):
+        make_backend(fake).observe_batch([make_status_handle()])

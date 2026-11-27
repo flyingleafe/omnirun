@@ -7,8 +7,8 @@ re-derived next pass), and spawns work items for the ``Start*`` decisions —
 it NEVER awaits provider I/O. Observation (the P4 stream spine: per-PLACED-job
 :class:`~omnirun.engine.jobstream.JobStreams` tasks + the
 :class:`~omnirun.engine.observer.Observer` cycle with its silence ladder)
-runs between passes; stream/observe I/O lives in those tasks, never in the
-pass. Wakeups: work-item completion, stream exit sentinels, external writes
+runs alongside passes in the daemon; stream/observe I/O never delays a pass.
+Wakeups: work-item completion, terminal observations, external writes
 (``wake()``), and the ``poll_interval`` timer.
 
 Entrypoints:
@@ -160,6 +160,7 @@ class Engine:
             typed,
             self._streams,
             skip=self._sup.live,
+            wake=self.wake,
             now=self._now,
             silence_threshold_s=silence_threshold_s,
             silence_thresholds=silence_thresholds,
@@ -582,7 +583,7 @@ class Engine:
             while not stop.is_set():
                 self._wake.clear()
                 try:
-                    await self.observe_once()
+                    self._observer.dispatch()
                     await self.run_pass()
                 except asyncio.CancelledError:
                     raise
@@ -610,7 +611,10 @@ class Engine:
             await self.shutdown()
 
     async def shutdown(self) -> None:
-        """Cancel every work item and stream within the shutdown budget
-        (intents and stream offsets persist; a successor engine adopts)."""
-        await self._sup.shutdown(timeout=_SHUTDOWN_BUDGET_S)
-        await self._streams.shutdown(timeout=_SHUTDOWN_BUDGET_S)
+        """Cancel observation polls, work items and streams within the shutdown
+        budget (intents and stream offsets persist; a successor engine adopts)."""
+        await asyncio.gather(
+            self._observer.shutdown(timeout=_SHUTDOWN_BUDGET_S),
+            self._sup.shutdown(timeout=_SHUTDOWN_BUDGET_S),
+            self._streams.shutdown(timeout=_SHUTDOWN_BUDGET_S),
+        )

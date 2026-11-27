@@ -305,6 +305,9 @@ bash/zsh/fish/powershell). The nix package ships the completions already.
 A job that cannot be placed right now is still accepted (exit 0) and stays
 queued; `submit` prints each relevant backend's reason (e.g. its ssh session
 expired, with the configured `reconnect_hint`), the same lines `explain` shows.
+With a daemon configured, backend names for submit (including `--after`,
+`--group` and `--matrix`) and enqueue are checked against the **daemon's**
+config, not the client's. Daemonless commands use the local configuration.
 
 | option | meaning |
 |---|---|
@@ -319,7 +322,11 @@ expired, with the configured `reconnect_hint`), the same lines `explain` shows.
 | `--backend NAME` | restrict to one configured backend |
 | `--push` | auto-push an unpushed HEAD to origin |
 | `--wait` | block until the job reaches RUNNING or a terminal state |
-| `--dry-run` | print the rendered payload (Slurm: full sbatch script) and exit |
+| `--dry-run` | preview the local payload (Slurm: full sbatch script) and exit |
+
+Dry-run is a local preview. If a daemon is configured, explicitly opt in
+with `omnirun --local submit --dry-run` and use locally configured backends.
+A named backend can be previewed offline without probing it.
 
 **`omnirun offers [resource flags] [--backend NAME]`** — probe and print the
 offer table without submitting (same resource flags as `submit`, minus policy
@@ -329,8 +336,8 @@ flags). Use this to inspect options before committing.
 the foreground (background it yourself). Serves an HTTP API
 (default `127.0.0.1:8787`, overridable in config or with these flags).
 
-**`omnirun enqueue [OPTIONS] [--count N] -- COMMAND...`** — hand a job to the
-running daemon's queue. Takes all of `submit`'s resource flags
+**`omnirun enqueue [OPTIONS] [--count N] -- COMMAND...`** — queue jobs without
+waiting for placement. Takes all of `submit`'s resource flags
 (`--gpus`, `--gpu-type`, `--vram`, `--time`, `--cpus`, `--mem`, `--disk`,
 `--outputs`, `--env`, `--push`) plus `--count N` (enqueue N copies) and
 `--backend NAME` (restrict placement to one backend).
@@ -338,8 +345,9 @@ running daemon's queue. Takes all of `submit`'s resource flags
 **`omnirun queue [--wait] [--cancel JOB|all] [-A|--all-projects]`** — show the
 stored jobs (scoped to the current repo unless `-A`); `--wait` polls until every
 job is terminal then summarizes; `--cancel` cancels one job (id prefix) or `all`
-(project-scoped unless `-A`; an explicit id prefix is never scoped). `--wait` and
-`enqueue` need a running daemon; `--cancel` works with or without one.
+(project-scoped unless `-A`; an explicit id prefix is never scoped). `--wait`
+needs a running daemon; daemonless `enqueue` leaves jobs queued for the next
+`tick` or `serve`. `--cancel` works with or without a daemon.
 
 **`omnirun ps [-A|--all-projects] [-a|--all] [-n|--limit N]`** — what is happening
 now: every in-flight job plus the `N` most recently submitted finished ones
@@ -349,6 +357,12 @@ repo unless `-A`, which adds a `PROJECT` column for the fleet.
 
 **`omnirun status <job>`** — one job's details (backend, offer, repo sha, exit
 code, timestamps).
+
+**`omnirun wait <job> [--until STATE] [--timeout D]`** (or `wait --group NAME`)
+— wait for `succeeded` by default, or `--until done` for any terminal state.
+When a daemon's event feed goes silent, `wait` checks durable job status and
+reconnects. Exit status is 0 on success, 3 if a job finishes in a different
+state, and 124 on timeout. This does not change how `logs --follow` streams.
 
 **`omnirun logs [-f|--follow] <job>`** — stream stdout+stderr; `-f` tails until
 the job finishes.

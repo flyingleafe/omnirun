@@ -31,6 +31,7 @@ import queue as queue_mod
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,7 @@ from omnirun.engine.verbs import (
     drain_events,
     durable_log_paths,
     edit_job,
+    enqueue_copies,
     gc_sweep,
     handle_of as handle_of,
     make_backends,
@@ -71,6 +73,7 @@ from omnirun.engine.verbs import (
     reprioritize_policy,
     resolve_meta_cap as resolve_meta_cap,
     retry_job,
+    submission_spec,
     submit_record as submit_record,
     wait_settled,
     WaitResult as WaitResult,
@@ -107,6 +110,10 @@ RegisterKey = Callable[["DeployKey"], None]
 _ITEM_TIMEOUT_S = 3600.0
 # Cadence of the --wait / logs -f drive loop between wakeups.
 _WAIT_POLL_S = 2.0
+# Wait monitors job state, unlike followed logs: a dead feed must recover.
+# Read past the daemon's 15 s heartbeat, but do not pin a wait indefinitely.
+_WAIT_EVENT_IDLE_S = 20.0
+_WAIT_STATUS_TIMEOUT_S = 5.0
 
 
 def resolve_spec_code(
@@ -438,14 +445,7 @@ class LocalClient:
         ``--backend`` pins the job via ``spec.only_backend``; the pure pass
         honors the pin, so the engine still sees ALL enabled backends (any
         other in-flight job's catch-up runs unimpeded)."""
-        if backend is not None:
-            if backend not in self.cfg.backends:
-                known = ", ".join(sorted(self.cfg.backends)) or "none configured"
-                raise BackendError(
-                    f"backend {backend!r} is not configured (known: {known})"
-                )
-            spec = spec.model_copy(update={"only_backend": backend})
-        spec = self._plan_code(spec)
+        spec = self._plan_code(submission_spec(self.cfg, spec, backend))
         session = self._session(tuning=_FOLLOW if wait else _CATCH_UP)
         job_id = spec.job_id
         submit_record(session.store, spec, datetime.now(timezone.utc))
@@ -467,20 +467,8 @@ class LocalClient:
         """Persist ``count`` copies of *spec* QUEUED WITHOUT placing them — a
         running daemon (or the next CLI invocation's catch-up) is the placer.
         Pure bookkeeping: no backends are touched."""
-        spec = self._plan_code(spec)
-        store = self._store()
-        now = datetime.now(timezone.utc)
-        job_ids: list[str] = []
-        for _ in range(max(1, count)):
-            job_spec = spec.model_copy(
-                update={
-                    "job_id": JobSpec.make_job_id(spec.name),
-                    "only_backend": backend,
-                }
-            )
-            submit_record(store, job_spec, now)
-            job_ids.append(job_spec.job_id)
-        return job_ids
+        spec = self._plan_code(submission_spec(self.cfg, spec, backend))
+        return enqueue_copies(self._store(), spec, count, datetime.now(timezone.utc))
 
     def submit_many(self, specs: list[JobSpec]) -> list[str]:
         """Persist an already-expanded set (a matrix/group, FUT-1) QUEUED —
@@ -488,11 +476,14 @@ class LocalClient:
         is idempotent, so an unresolved base still resolves exactly once per
         distinct plan) — then run ONE engine drive so whatever fits places
         now; the rest waits for the next catch-up or a daemon."""
+        # Validate every pin before any cells are written (or code is planned).
+        for spec in specs:
+            submission_spec(self.cfg, spec)
+        specs = [self._plan_code(spec) for spec in specs]
         store = self._store()
         now = datetime.now(timezone.utc)
         job_ids: list[str] = []
         for spec in specs:
-            spec = self._plan_code(spec)
             submit_record(store, spec, now)
             job_ids.append(spec.job_id)
         session = self._session()
@@ -865,6 +856,7 @@ class RemoteClient:
         from omnirun import wire
 
         self._base = base_url.rstrip("/")
+        self._request_timeout = timeout
         # Version handshake (CLI-6): every request carries the client version;
         # every response is checked against the daemon's advertised pair.
         self._http = httpx.Client(
@@ -1079,10 +1071,9 @@ class RemoteClient:
                 yield item
 
     def _event_frames(
-        self, after: int | None, *, follow: bool
+        self, after: int | None, *, follow: bool, timeout: float | None = None
     ) -> Generator[EventRow | None, None, None]:
-        """The raw SSE loop: decoded event rows, with ``None`` for each
-        keepalive comment (the wait verb uses those to check its deadline)."""
+        """The raw SSE loop: decoded event rows, with ``None`` for comments."""
         import json as _json
 
         from omnirun import wire
@@ -1091,7 +1082,10 @@ class RemoteClient:
         if after is not None:
             params["after"] = str(after)
         with self._http.stream(
-            "GET", "/events", params=params, timeout=self._stream_timeout
+            "GET",
+            "/events",
+            params=params,
+            timeout=self._stream_timeout if timeout is None else timeout,
         ) as resp:
             if resp.status_code >= 400:
                 resp.read()
@@ -1125,64 +1119,73 @@ class RemoteClient:
         until: JobState | None = None,
         timeout: float | None = None,
     ) -> WaitResult:
-        """Blocking wait against a daemon (OBS-10): event-driven over the
-        ``/events`` SSE feed — a watched job's event triggers one status
-        re-read; keepalive frames bound how stale the deadline check can get.
-        The daemon's engine is what advances the jobs meanwhile."""
-        import time as _time
-
-        deadline = _time.monotonic() + timeout if timeout is not None else None
-        states: dict[str, JobState] = {}
-
-        def _refresh(jid: str) -> None:
-            try:
-                rec = self.status(jid)
-                states[jid] = rec.state
-            except KeyError:
-                states[jid] = JobState.CANCELLED  # vanished mid-wait: settled
-
-        def _done() -> bool:
-            return all(wait_settled(states[jid], until) for jid in job_ids)
-
+        """Observe `/events` for latency, with bounded status reads as a fallback
+        for silent feeds, dropped connections and missed job events."""
         import httpx
 
-        for jid in job_ids:
-            _refresh(jid)
-        while not _done():
-            if deadline is not None and _time.monotonic() >= deadline:
-                return WaitResult(states=states, timed_out=True)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        states: dict[str, JobState] = {}
+        watched = dict.fromkeys(job_ids)
+
+        def _budget(limit: float) -> float:
+            if deadline is None:
+                return limit
+            return min(limit, deadline - time.monotonic())
+
+        def _refresh(jid: str) -> None:
+            budget = _budget(min(self._request_timeout, _WAIT_STATUS_TIMEOUT_S))
+            if budget <= 0:
+                return
             try:
-                frames = self._event_frames(None, follow=True)
-                try:
-                    # Subscribe-then-snapshot, race-free: the daemon's first
-                    # frame (the hello comment) confirms the feed's cursor is
-                    # fixed, so events between our snapshot below and the
-                    # subscribe can no longer be missed.
-                    next(frames, None)
-                    for jid in job_ids:
-                        _refresh(jid)
-                    if _done():
-                        break
+                states[jid] = self._status(jid, timeout=budget).state
+            except KeyError:
+                states[jid] = JobState.CANCELLED  # vanished mid-wait: settled
+            except ConnectionError:
+                # Keep the last known state and retry if the daemon is restarting.
+                pass
+
+        def _done() -> bool:
+            return len(states) == len(watched) and all(
+                wait_settled(state, until) for state in states.values()
+            )
+
+        while True:
+            cycle_start = time.monotonic()
+            for jid in watched:
+                _refresh(jid)
+            if _done():
+                return WaitResult(states=states, timed_out=False)
+            budget = _budget(min(self._request_timeout, _WAIT_EVENT_IDLE_S))
+            if budget <= 0:
+                return WaitResult(states=states, timed_out=True)
+            refresh_at = time.monotonic() + _WAIT_EVENT_IDLE_S
+            try:
+                # Bound both response headers and body reads. The daemon's
+                # first comment confirms the subscription cursor is fixed;
+                # snapshot again then to close the subscribe/snapshot race.
+                with closing(
+                    self._event_frames(None, follow=True, timeout=budget)
+                ) as frames:
                     for item in frames:
-                        if deadline is not None and _time.monotonic() >= deadline:
+                        now = time.monotonic()
+                        if deadline is not None and now >= deadline:
                             return WaitResult(states=states, timed_out=True)
-                        if item is None:
-                            # Keepalive: cheap belt-and-braces refresh so a
-                            # missed edge can never wedge the wait.
-                            for jid in job_ids:
+                        if item is None or now >= refresh_at:
+                            for jid in watched:
                                 _refresh(jid)
-                        elif item.job_id in states:
+                            refresh_at = time.monotonic() + _WAIT_EVENT_IDLE_S
+                        elif item.job_id in watched:
                             _refresh(item.job_id)
                         if _done():
-                            break
-                finally:
-                    frames.close()
-            except (ConnectionError, httpx.HTTPError):
-                # Daemon restarting: back off, re-poll, re-subscribe.
-                _time.sleep(2.0)
-            for jid in job_ids:
-                _refresh(jid)
-        return WaitResult(states=states, timed_out=False)
+                            return WaitResult(states=states, timed_out=False)
+            except httpx.HTTPError:
+                # Idle timeout / disconnect: close the feed and recheck durable
+                # status before subscribing again. An already slow read needs
+                # no extra delay; pace fast errors and immediate EOF.
+                pass
+            delay = _budget(_WAIT_POLL_S - (time.monotonic() - cycle_start))
+            if delay > 0:
+                time.sleep(delay)
 
     def explain(self, ref: str) -> JobExplanation:
         data = self._get(f"/jobs/{ref}/explain")
@@ -1207,7 +1210,10 @@ class RemoteClient:
         return JobRecord.model_validate(data["job"])
 
     def status(self, ref: str) -> JobRecord:
-        data = self._get(f"/jobs/{ref}/status")
+        return self._status(ref, timeout=self._request_timeout)
+
+    def _status(self, ref: str, *, timeout: float) -> JobRecord:
+        data = self._get(f"/jobs/{ref}/status", timeout=timeout)
         return JobRecord.model_validate(data["job"])
 
     def cancel(self, rec: JobRecord, *, force: bool = False, wait: bool = True) -> None:

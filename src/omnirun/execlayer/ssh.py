@@ -224,7 +224,7 @@ class SSHExec(Exec):
         raise ExecError(message)
 
     @contextmanager
-    def _op_slot(self) -> Iterator[None]:
+    def _op_slot(self, timeout: float | None = None) -> Iterator[None]:
         """Hold one channel slot on the shared master for the duration of a
         command (no-op when uncapped). Gates the short, bursty ops (``run`` and
         transfers) that otherwise stampede past ``MaxSessions``; NOT the master
@@ -235,7 +235,9 @@ class SSHExec(Exec):
             yield
             return
         sem = _op_semaphore(self._master_key(), self.max_concurrency)
-        sem.acquire()
+        acquired = sem.acquire() if timeout is None else sem.acquire(timeout=timeout)
+        if not acquired:
+            raise ExecError(f"waiting for an SSH channel on {self.target} timed out")
         try:
             yield
         finally:
@@ -369,14 +371,16 @@ class SSHExec(Exec):
 
     def _master_alive(self) -> bool:
         """True if the shared ControlMaster socket answers `-O check` (live)."""
-        return (
-            subprocess.run(
+        try:
+            proc = subprocess.run(
                 [*self.ssh_command, *self._ssh_opts(), "-O", "check", self.target],
                 capture_output=True,
                 text=True,
-            ).returncode
-            == 0
-        )
+                timeout=5.0,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        return proc.returncode == 0
 
     # --- Exec protocol -----------------------------------------------------
 
@@ -403,7 +407,7 @@ class SSHExec(Exec):
         healed = False
         while True:
             try:
-                with self._op_slot():
+                with self._op_slot(timeout):
                     proc = subprocess.run(
                         argv,
                         input=stdin,

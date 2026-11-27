@@ -67,6 +67,9 @@ WAIT_UNKNOWN_NOTE = "queue busy — estimate unknown (backfill estimates are unr
 # cannot re-auth on a password/2FA host. Override with [backends.x] ssh_max_concurrency.
 DEFAULT_SLURM_SSH_MAX_CONCURRENCY = 6
 
+# A stalled login node must not leave a status round in flight indefinitely.
+_OBSERVE_TIMEOUT_S = 30.0
+
 
 # --- partition / QOS parsing helpers -----------------------------------------
 
@@ -991,15 +994,20 @@ class SlurmBackend(Backend):
         commands += [jobdir.status_command(h.data["job_dir"]) for h in handles]
         try:
             self._connect(interactive=False)
-            results = self.exec_.run_batch(commands)
+            results = self.exec_.run_batch(commands, timeout=_OBSERVE_TIMEOUT_S)
         except ExecError as e:
             raise BackendUnreachable(str(e)) from e
+        queue = results[0]
+        if not queue.ok:
+            # A failed query is not evidence that any job disappeared.
+            raise BackendUnreachable(
+                f"squeue on {self.name} failed (exit {queue.returncode}): {queue.stderr.strip()}"
+            )
         states: dict[str, str] = {}
-        if results[0].ok:
-            for line in results[0].stdout.strip().splitlines():
-                parts = line.split("|")
-                if len(parts) >= 2 and parts[1].strip():
-                    states[parts[0].strip()] = parts[1].strip().split()[0]
+        for line in queue.stdout.splitlines():
+            parts = line.split("|")
+            if len(parts) >= 2 and parts[1].strip():
+                states[parts[0].strip()] = parts[1].strip().split()[0]
         reports: list[StatusReport] = []
         for h, triple in zip(handles, results[1:]):
             state = states.get(names[h.job_id], "")

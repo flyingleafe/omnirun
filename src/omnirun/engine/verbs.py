@@ -738,6 +738,27 @@ def drain_events(store: Store, cursor: int) -> tuple[list[EventRow], int]:
 # --------------------------------------------------------------------------- store verbs
 
 
+def submission_spec(cfg: Config, spec: JobSpec, backend: str | None = None) -> JobSpec:
+    """Validate the effective pin against the placer's config before intake."""
+    pin = spec.only_backend if backend is None else backend
+    if pin is not None and pin not in cfg.backends:
+        known = ", ".join(sorted(cfg.backends)) or "none configured"
+        raise BackendError(f"backend {pin!r} is not configured (known: {known})")
+    if pin == spec.only_backend:
+        return spec
+    return spec.model_copy(update={"only_backend": pin})
+
+
+def enqueue_copies(store: Store, spec: JobSpec, count: int, now: datetime) -> list[str]:
+    """Persist copies of a validated spec with fresh job IDs and the same pin."""
+    ids: list[str] = []
+    for _ in range(max(1, count)):
+        job_id = JobSpec.make_job_id(spec.name)
+        submit_record(store, spec.model_copy(update={"job_id": job_id}), now)
+        ids.append(job_id)
+    return ids
+
+
 def submit_record(store: Store, spec: JobSpec, now: datetime) -> JobRecord:
     """Persist *spec* as a fresh QUEUED job via the ``submit`` transition.
 

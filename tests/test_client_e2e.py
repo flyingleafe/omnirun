@@ -22,7 +22,12 @@ from pathlib import Path
 
 import pytest
 
-from omnirun.backends.base import Backend, CapacityError, ProvisioningSink
+from omnirun.backends.base import (
+    Backend,
+    BackendError,
+    CapacityError,
+    ProvisioningSink,
+)
 from omnirun.client import LocalClient, submit_record
 from omnirun.config import BackendConfig, Config, StateConfig
 from omnirun.models import (
@@ -234,6 +239,35 @@ def test_submit_places_and_reports(harness: Harness) -> None:
         "provision",
         "activate",
     ]
+
+
+def test_daemonless_intake_validates_pins_before_any_writes(harness: Harness) -> None:
+    client = harness.client
+    valid = _spec("valid", only_backend="a")
+    invalid = _spec("invalid", only_backend="daemon-only")
+
+    for submit in (
+        lambda: client.submit(valid, backend="daemon-only"),
+        lambda: client.submit(invalid),
+        lambda: client.enqueue(valid, backend="daemon-only", count=2),
+        lambda: client.enqueue(invalid, count=2),
+        lambda: client.submit_many([valid, invalid]),
+    ):
+        with pytest.raises(BackendError, match="'daemon-only'.*known: a"):
+            submit()
+        assert not harness.store.list_jobs()
+        assert not harness.store.events_after(0)
+
+
+def test_daemonless_enqueue_preserves_spec_pin_without_an_override(
+    harness: Harness,
+) -> None:
+    ids = harness.client.enqueue(_spec("pinned", only_backend="a"), count=2)
+    assert len(set(ids)) == 2
+    records = harness.store.list_jobs()
+    assert {rec.spec.job_id for rec in records} == set(ids)
+    assert all(rec.spec.only_backend == "a" for rec in records)
+    assert all(rec.state is JobState.QUEUED for rec in records)
 
 
 def test_full_lifecycle_to_captured_reaped_terminal(harness: Harness) -> None:

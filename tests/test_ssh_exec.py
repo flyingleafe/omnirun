@@ -129,6 +129,13 @@ def test_run_timeout_maps_to_124(ex, recorder):
     assert not r.ok
 
 
+def test_run_does_not_wait_indefinitely_for_a_channel(recorder, cm_dir):
+    ex = SSHExec("box", control_dir=cm_dir, max_concurrency=1)
+    with ex._op_slot(), pytest.raises(ExecError, match="waiting for an SSH channel"):
+        ex.run("squeue", timeout=0)
+    assert not recorder.calls
+
+
 def test_run_check_raises(ex, recorder):
     recorder.behavior = lambda argv, kw: subprocess.CompletedProcess(
         argv, 3, stdout="", stderr="boom"
@@ -183,6 +190,18 @@ def test_ensure_master_alive_checks_only(ex, recorder):
     argv = recorder.last
     assert "-O" in argv and argv[argv.index("-O") + 1] == "check"
     assert "BatchMode=yes" not in opt_pairs(argv)
+
+
+def test_stalled_master_check_falls_back_to_noninteractive_reconnect(ex, recorder):
+    def behavior(argv, kwargs):
+        if "-O" in argv:
+            assert kwargs["timeout"] > 0
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    recorder.behavior = behavior
+    ex.ensure_master(interactive=False)
+    assert recorder.last[-1] == "true"
 
 
 def test_ensure_master_noninteractive_dead_raises_hint(ex, recorder):

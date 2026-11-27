@@ -540,7 +540,7 @@ def submit(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Print the rendered payload for the chosen backend; do not submit.",
+        help="Print the local payload without submitting (daemonless only).",
     ),
     wait: bool = typer.Option(
         False,
@@ -602,6 +602,11 @@ def submit(
 
     if dry_run and (grouped or after):
         _die("--dry-run cannot be combined with --matrix/--group/--after")
+    if dry_run and cfg.daemon.resolved_base_url() is not None:
+        _die(
+            "--dry-run previews local backend configuration only; use "
+            "`omnirun --local submit --dry-run` with a locally configured backend"
+        )
 
     # --dry-run just renders the payload; when a single backend is named we skip
     # probing entirely so you can preview scripts offline (before creds/access
@@ -654,8 +659,6 @@ def submit(
                     }
                 )
             if backend is not None:
-                if backend not in cfg.backends:
-                    _die(f"unknown backend {backend!r} (see `omnirun backends`)")
                 spec = spec.model_copy(update={"only_backend": backend})
             with reporting(lambda msg: console.print(f"[dim]· {msg}[/dim]")):
                 spec = client.plan_code(spec)
@@ -1006,7 +1009,7 @@ def tick() -> None:
 
 
 @app.command(
-    help="Enqueue a job for a running daemon to place: "
+    help="Queue jobs without waiting for placement: "
     "omnirun enqueue [OPTIONS] -- COMMAND..."
 )
 @friendly_errors

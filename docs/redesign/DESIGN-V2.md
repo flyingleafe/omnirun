@@ -263,7 +263,10 @@ replaced by worse.
 ### 5.3 Status derivation and the recovery ladder
 
 Primary: sentinels (exit ⇒ terminal; heartbeat/log bytes ⇒ alive).
-Fallback: batched `observe()` per endpooint for stream-silent placements.
+Fallback: batched `observe()` per provider for stream-silent placements.
+The resident engine keeps at most one fallback poll in flight per provider;
+it neither waits for a poll before scheduling nor lets a slow poll block
+other providers. Daemonless catch-up still waits for its observation round.
 Escalation on silence (per-backend thresholds): stream reconnect → batched
 job-dir read (`result.json` wins, a finished job settles from it — never
 re-executed) → runtime-native check (squeue by name) → only then
@@ -298,7 +301,9 @@ Kept from v1: thin client, HTTP+SSE, typed error re-raising, config-only
 mode selection, project scoping. Added:
 
 - `GET /events` — SSE feed of job_events (FUT-9); `wait` verb built on it
-  (OBS-10).
+  (OBS-10). A bounded subscription read plus durable status snapshots
+  recover from an idle, broken, or missed feed. The wait deadline limits
+  subscription and status request budgets independently of `logs --follow`.
 - Version handshake header; mismatch = one-line upgrade instruction (CLI-6).
 - Group verbs: `submit --matrix`/manifest expands to a `group_id`'d set
   sharing one code plan; `ps/wait/cancel/retry/pull --group` filter;
@@ -307,6 +312,14 @@ mode selection, project scoping. Added:
 - `explain <job>`: the scheduler's pure ranking for this job, verbatim
   (SCHED-7 explainability; "why is my job where it is" from the event log).
 - `--json` everywhere; exit codes contractual (SC-4).
+
+The placer validates backend pins at intake: daemon config over HTTP, local
+config in daemonless mode. The CLI captures the repo and expands groups with
+their code plan, pins and dependencies but never validates them against laptop
+backend names in daemon mode. The placer validates every cell's pin before
+persisting any member of a batch. `submit --dry-run` is instead an explicitly
+local presentation of the local backend configuration; it never exposes the
+daemon's worker setup through the wire.
 
 ## 8. Daemonless = same engine, shorter life (ROBUST-8)
 

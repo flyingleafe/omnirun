@@ -60,6 +60,7 @@ from omnirun.engine.verbs import (
     drain_events,
     durable_log_paths,
     edit_job,
+    enqueue_copies,
     gc_sweep,
     handle_of,
     make_backends,
@@ -70,6 +71,7 @@ from omnirun.engine.verbs import (
     pull_to_dir,
     reprioritize_policy,
     retry_job,
+    submission_spec,
     submit_record,
 )
 from omnirun.models import (
@@ -439,13 +441,7 @@ class Daemon:
 
     def _accept_submit(self, spec: JobSpec, backend: str | None) -> str:
         """Validate + persist a submit as QUEUED; returns the job id."""
-        if backend is not None:
-            if backend not in self.cfg.backends:
-                known = ", ".join(sorted(self.cfg.backends)) or "none configured"
-                raise BackendError(
-                    f"backend {backend!r} is not configured (known: {known})"
-                )
-            spec = spec.model_copy(update={"only_backend": backend})
+        spec = submission_spec(self.cfg, spec, backend)
         submit_record(self._store, spec, datetime.now(timezone.utc))
         return spec.job_id
 
@@ -769,31 +765,21 @@ class Daemon:
             # engine — it commits in milliseconds and never waits on placement.
             if body.get("mode") == "enqueue":
                 now = datetime.now(timezone.utc)
-                ids: list[str] = []
-                if body.get("specs"):
-                    # An already-expanded set (matrix/group): each spec keeps
-                    # its own job_id/group as the client expanded it.
-                    for raw in body["specs"]:
-                        job_spec = JobSpec.model_validate(raw)
-                        submit_record(d._store, job_spec, now)
-                        ids.append(job_spec.job_id)
-                    d.wake()
-                    return _json({"job_ids": ids})
-                spec = JobSpec.model_validate(body["spec"])
-                if backend is not None and backend not in d.cfg.backends:
-                    known = ", ".join(sorted(d.cfg.backends)) or "none configured"
-                    raise BackendError(
-                        f"backend {backend!r} is not configured (known: {known})"
+                if "specs" in body:
+                    # Keep each cell's job ID, group, dependencies and pin.
+                    # Decode and validate the entire set before the first write.
+                    specs = [
+                        submission_spec(d.cfg, JobSpec.model_validate(raw))
+                        for raw in body["specs"]
+                    ]
+                    ids = [
+                        submit_record(d._store, spec, now).spec.job_id for spec in specs
+                    ]
+                else:
+                    spec = submission_spec(
+                        d.cfg, JobSpec.model_validate(body["spec"]), backend
                     )
-                for _ in range(max(1, int(body.get("count", 1)))):
-                    job_spec = spec.model_copy(
-                        update={
-                            "job_id": JobSpec.make_job_id(spec.name),
-                            "only_backend": backend,
-                        }
-                    )
-                    submit_record(d._store, job_spec, now)
-                    ids.append(job_spec.job_id)
+                    ids = enqueue_copies(d._store, spec, int(body.get("count", 1)), now)
                 d.wake()
                 return _json({"job_ids": ids})
             spec = JobSpec.model_validate(body["spec"])

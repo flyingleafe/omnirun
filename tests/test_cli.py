@@ -463,6 +463,23 @@ def test_submit_dry_run_offline_backend_skips_probe(env):
     assert _store().list_job_ids() == []
 
 
+@pytest.mark.parametrize("pin", [[], ["--backend", "offline"]])
+def test_daemon_mode_dry_run_requires_explicit_local_preview(env, pin, monkeypatch):
+    monkeypatch.delenv("OMNIRUN_DAEMON_ADDRESS", raising=False)
+    env.config_file.write_text(BASE_CONFIG + '\n[daemon]\naddress = "127.0.0.1:9"\n')
+    args = ["submit", "--dry-run", *pin, "--", "echo ok"]
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1
+    assert "omnirun --local submit --dry-run" in result.output
+    assert "#!/usr/bin/env bash" not in result.output
+
+    result = runner.invoke(app, ["--local", *args])
+    assert result.exit_code == 0, result.output
+    assert "#!/usr/bin/env bash" in result.output
+    assert _store().list_job_ids() == []
+
+
 def test_submit_backend_restriction(env):
     env.config_file.write_text(
         BASE_CONFIG + '\n[backends.other]\ntype = "stub"\ncost_per_hour = 1.0\n'

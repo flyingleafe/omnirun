@@ -39,6 +39,7 @@ from omnirun.models import (
     CodePlan,
     DeployKey,
     JobHandle,
+    JobRecord,
     JobSpec,
     JobState,
     JobStatus,
@@ -267,6 +268,143 @@ def test_submit_ps_status_roundtrip(harness: _Harness) -> None:
         assert rec.state in (JobState.RUNNING, JobState.SUCCEEDED)
         # The resident engine settles it from the exit sentinel on its stream.
         _await_state(client, outcome.job_id, {JobState.SUCCEEDED})
+    finally:
+        client.close()
+
+
+def test_cli_submit_and_enqueue_use_the_daemon_backend_config(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from omnirun.cli import app
+
+    local_config = harness.tmp_path / "client.toml"
+    local_config.write_text('[backends.laptop_only]\ntype = "local"\n')
+    local_state = harness.tmp_path / "client-state"
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("OMNIRUN_STATE_DIR", str(local_state))
+    monkeypatch.setattr("omnirun.repo.find_repo_root", lambda: harness.tmp_path)
+    monkeypatch.setattr(
+        "omnirun.repo.capture_repo_state", lambda *args, **kwargs: _spec().repo
+    )
+    plan_calls: list[str] = []
+
+    def _plan(ref: RepoRef, **_kwargs: object) -> CodePlan:
+        plan_calls.append(ref.sha)
+        return CodePlan(kind="local", origin="")
+
+    monkeypatch.setattr("omnirun.client.resolve_code_plan", _plan)
+    runner = CliRunner()
+    root = ["--config", str(local_config), "--daemon", harness.url]
+    client = RemoteClient(harness.url)
+    try:
+        plain = runner.invoke(
+            app,
+            [*root, "submit", "--backend", "fake", "--name", "pre", "--", "echo pre"],
+        )
+        assert plain.exit_code == 0, plain.output
+        (prereq,) = client.list_jobs()
+
+        for name, verb, flags, expected in (
+            ("dep", "submit", ["--after", prereq.spec.job_id[:8]], "queued"),
+            (
+                "grid",
+                "submit",
+                [
+                    "--group",
+                    "sweep",
+                    "--matrix",
+                    "seed=0,1",
+                    "--after",
+                    prereq.spec.job_id,
+                ],
+                "submitted 2 job(s) as group sweep",
+            ),
+            ("copies", "enqueue", ["--count", "2"], "enqueued 2 job(s)"),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    *root,
+                    verb,
+                    "--backend",
+                    "fake",
+                    "--name",
+                    name,
+                    *flags,
+                    "--",
+                    "echo ok",
+                ],
+            )
+            assert result.exit_code == 0, result.output
+            assert expected in result.output
+
+        records = client.list_jobs()
+        deps = [rec.spec for rec in records if rec.spec.depends_on]
+        cells = [spec for spec in deps if spec.group == "sweep"]
+        assert len(records) == 6
+        assert all(rec.spec.only_backend == "fake" for rec in records)
+        assert len(deps) == 3 and all(
+            s.depends_on == [prereq.spec.job_id] for s in deps
+        )
+        assert len(cells) == 2 and {s.env_vars["seed"] for s in cells} == {"0", "1"}
+        assert len(plan_calls) == 4  # once per CLI command, not per cell/copy
+        assert not local_state.exists()
+
+        rejected = runner.invoke(
+            app,
+            [
+                *root,
+                "submit",
+                "--group",
+                "bad",
+                "--backend",
+                "laptop_only",
+                "--",
+                "echo bad",
+            ],
+        )
+        assert rejected.exit_code == 1
+        assert (
+            "backend 'laptop_only' is not configured (known: fake)" in rejected.output
+        )
+        assert len(client.list_jobs()) == 6
+    finally:
+        client.close()
+
+
+def test_daemon_intake_validates_pins_before_any_writes(harness: _Harness) -> None:
+    import httpx
+
+    client = RemoteClient(harness.url)
+    valid = _spec("valid").model_copy(update={"only_backend": "fake"})
+    invalid = _spec("invalid").model_copy(update={"only_backend": "laptop-only"})
+    try:
+        for submit in (
+            lambda: client.submit(valid, backend="laptop-only"),
+            lambda: client.submit(invalid),
+            lambda: client.enqueue(valid, backend="laptop-only", count=2),
+            lambda: client.enqueue(invalid, count=2),
+            lambda: client.submit_many([valid, invalid]),
+        ):
+            with pytest.raises(BackendError, match="'laptop-only'.*known: fake"):
+                submit()
+            assert not client.list_jobs()
+            assert not list(client.events(after=0, follow=False))
+
+        # The raw wire batch must also be fully decoded before writing its first cell.
+        response = httpx.post(
+            f"{harness.url}/jobs",
+            json={"mode": "enqueue", "specs": [valid.model_dump(mode="json"), {}]},
+        )
+        assert response.status_code == 400
+        assert not client.list_jobs()
+        assert not list(client.events(after=0, follow=False))
+
+        ids = client.enqueue(valid, count=2)
+        assert len(set(ids)) == 2
+        assert all(client.status(jid).spec.only_backend == "fake" for jid in ids)
     finally:
         client.close()
 
@@ -1038,6 +1176,101 @@ def test_remote_wait_times_out(tmp_path: Path) -> None:
         assert result.timed_out is True
         assert not result.states[ids[0]].terminal
     finally:
+        client.close()
+        h.stop()
+
+
+def test_remote_wait_recovers_after_subscribed_feed_goes_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subscribed = threading.Event()
+    snapshotted = threading.Event()
+    release_feed = threading.Event()
+
+    def _silent_feed(_self: Daemon, _cursor: int, _follow: bool) -> Iterator[str]:
+        subscribed.set()
+        yield ": hello\n\n"
+        release_feed.wait(6.0)  # open socket, no heartbeat or finish event
+
+    monkeypatch.setattr(Daemon, "_serve_events", _silent_feed)
+    monkeypatch.setattr("omnirun.client._WAIT_EVENT_IDLE_S", 0.25)
+    monkeypatch.setattr("omnirun.client._WAIT_POLL_S", 0.05)
+    spec = _spec("silent-feed")
+    provider = FakeAsyncProvider()
+    finished = asyncio.Event()
+    provider.streams[spec.job_id] = [ScriptedStream(Stall(finished), exit_line(0))]
+    h = _async_daemon(tmp_path, provider)
+    client = RemoteClient(h.url)
+    get = client._get
+
+    def _after_snapshot(path: str, **kwargs: object) -> object:
+        data = get(path, **kwargs)
+        if path == f"/jobs/{spec.job_id}/status" and subscribed.is_set():
+            snapshotted.set()
+        return data
+
+    def _finish() -> None:
+        if snapshotted.wait(4.0):
+            h.daemon._engine_loop().call_soon_threadsafe(finished.set)
+
+    finisher = threading.Thread(target=_finish, daemon=True)
+    try:
+        assert client.submit(spec).placed
+        monkeypatch.setattr(client, "_get", _after_snapshot)
+        finisher.start()
+        start = time.monotonic()
+        result = client.wait([spec.job_id], until=JobState.SUCCEEDED, timeout=4.0)
+        assert time.monotonic() - start < 4.0
+        assert subscribed.is_set() and snapshotted.is_set()
+        assert not result.timed_out
+        assert result.states == {spec.job_id: JobState.SUCCEEDED}
+    finally:
+        release_feed.set()
+        snapshotted.set()
+        if finisher.ident is not None:
+            finisher.join(timeout=1.0)
+        client.close()
+        h.stop()
+
+
+@pytest.mark.parametrize("phase", ["headers", "body", "status"])
+def test_remote_wait_deadline_bounds_stalled_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    started = threading.Event()
+    status_started = threading.Event()
+    release = threading.Event()
+
+    def _silent_feed(_self: Daemon, _cursor: int, _follow: bool) -> Iterator[str]:
+        started.set()
+        if phase != "headers":
+            yield ": hello\n\n"
+        release.wait(3.0)
+
+    monkeypatch.setattr(Daemon, "_serve_events", _silent_feed)
+    h = _sync_harness(tmp_path, lambda n, b: _UnfitBackend(n, b))
+    client = RemoteClient(h.url)
+    try:
+        ids = client.enqueue(_spec("wait-budget"))
+        resolve_job = h.daemon._store.resolve_job
+
+        def _stall_status(ref: str) -> JobRecord:
+            if phase == "status" and started.is_set():
+                status_started.set()
+                release.wait(3.0)
+            return resolve_job(ref)
+
+        monkeypatch.setattr(h.daemon._store, "resolve_job", _stall_status)
+        start = time.monotonic()
+        result = client.wait(ids, timeout=0.4)
+        assert time.monotonic() - start < 1.5
+        assert started.is_set()
+        if phase == "status":
+            assert status_started.is_set()
+        assert result.timed_out
+        assert not result.states[ids[0]].terminal
+    finally:
+        release.set()
         client.close()
         h.stop()
 

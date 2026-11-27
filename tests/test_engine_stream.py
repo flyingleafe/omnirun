@@ -377,6 +377,47 @@ def test_live_stream_vetoes_the_ladder(gated_store: Store, tmp_path: Path) -> No
     assert rec.state is JobState.RUNNING and rec.last_status is None
 
 
+def test_stream_bytes_veto_death_from_inflight_poll(
+    gated_store: Store, tmp_path: Path
+) -> None:
+    clock = Clock()
+    fake = FakeAsyncProvider()
+    resume_stream = asyncio.Event()
+    resume_poll = asyncio.Event()
+    fake.streams["j1"] = [
+        ScriptedStream(Stall(resume_stream), phase_line("run"), Stall(asyncio.Event()))
+    ]
+    fake.gates["batch"] = resume_poll
+    fake.batch["j1"] = BatchObservation("j1", runtime_state="gone")
+    engine = make_engine(gated_store, fake, [make_slot()], tmp_path, clock)
+
+    async def main() -> None:
+        try:
+            engine.submit(make_spec("j1"))
+            await engine.run_until_quiescent()
+            clock.advance(30)
+            await engine.observe_once()  # restart
+            clock.advance(6)
+            async with asyncio.timeout(5):
+                poll = asyncio.create_task(engine.observe_once())
+                while not fake.batch_calls:
+                    await asyncio.sleep(0)
+                resume_stream.set()
+                while engine.streams.substate("j1") != "run":
+                    await asyncio.sleep(0)
+                resume_poll.set()
+                assert await poll == 0
+        finally:
+            resume_poll.set()
+            await engine.shutdown()
+
+    asyncio.run(main())
+    assert actions(gated_store, "j1") == ["submit", "reserve", "provision", "activate"]
+    rec = gated_store.load_job("j1")
+    assert rec is not None and rec.state is JobState.RUNNING
+    assert rec.last_status is not None and rec.last_status.status is JobStatus.RUNNING
+
+
 def test_durable_result_wins_over_silent_stream(
     gated_store: Store, tmp_path: Path
 ) -> None:
