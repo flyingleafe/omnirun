@@ -67,6 +67,13 @@ WAIT_UNKNOWN_NOTE = "queue busy — estimate unknown (backfill estimates are unr
 # cannot re-auth on a password/2FA host. Override with [backends.x] ssh_max_concurrency.
 DEFAULT_SLURM_SSH_MAX_CONCURRENCY = 6
 
+# Default cap on log followers (one per followed running job) on that master.
+# Followers hold their channel for the job's life, so they get a budget of
+# their own; ops + followers (6 + 3) stay under MaxSessions (10). Jobs beyond it
+# wait for a slot, covered by the engine's silence ladder (batched polls).
+# Override with [backends.x] ssh_max_streams.
+DEFAULT_SLURM_SSH_MAX_STREAMS = 3
+
 # A stalled login node must not leave a status round in flight indefinitely.
 _OBSERVE_TIMEOUT_S = 30.0
 
@@ -313,6 +320,10 @@ class SlurmBackend(Backend):
                 max_concurrency=self.config.extra(
                     "ssh_max_concurrency", DEFAULT_SLURM_SSH_MAX_CONCURRENCY
                 ),
+                max_streams=self.config.extra(
+                    "ssh_max_streams", DEFAULT_SLURM_SSH_MAX_STREAMS
+                ),
+                connect_timeout=self.config.extra("ssh_connect_timeout", 30.0),
                 reconnect_hint=self.config.reconnect_hint,
                 # Opt-in: after a failed non-interactive reconnect, stop dialing
                 # this login host for N seconds (expired-credential auth storms).

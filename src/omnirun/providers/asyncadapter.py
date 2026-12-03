@@ -58,6 +58,7 @@ from omnirun.engine.outcomes import (
     WorkerDead,
 )
 from omnirun.engine.providertypes import BatchObservation, EnsureResult, resource_key
+from omnirun.execlayer.base import FollowCancel, follow_cancel_scope
 from omnirun.models import (
     CancelMode,
     JobHandle,
@@ -304,7 +305,13 @@ class AsyncBackendProvider:
         self, job: JobRecord, external_key: str, *, from_offset: int = 0
     ) -> AsyncIterator[bytes]:
         """The canonical per-job byte stream: the backend's follow-tail bridged
-        thread→async through a bounded queue, resuming at *from_offset*."""
+        thread→async through a bounded queue, resuming at *from_offset*.
+
+        When the reader stops (the engine cancels the task on terminal, or
+        restarts a silent stream), the follower's process is killed through
+        a :class:`FollowCancel`, not merely abandoned. A pump blocked in a read
+        that never returns used to keep its ssh client — and the multiplexed
+        session or fresh dial it held — alive until the daemon died."""
         handle = await self._resolve_handle(job)
         if handle is None:
             raise WorkerDead(f"no resource with key {external_key} exists")
@@ -313,22 +320,24 @@ class AsyncBackendProvider:
             maxsize=_STREAM_QUEUE_MAX
         )
         stop = threading.Event()
+        cancel = FollowCancel()
 
         def _pump() -> None:
             skipped = 0
             try:
-                for line in self._backend.logs(handle, follow=True):
-                    if stop.is_set():
-                        return
-                    chunk = line.encode() + b"\n"
-                    if skipped < from_offset:
-                        take = min(from_offset - skipped, len(chunk))
-                        skipped += take
-                        chunk = chunk[take:]
-                        if not chunk:
-                            continue
-                    if not _put(loop, queue, stop, chunk):
-                        return
+                with follow_cancel_scope(cancel):
+                    for line in self._backend.logs(handle, follow=True):
+                        if stop.is_set():
+                            return
+                        chunk = line.encode() + b"\n"
+                        if skipped < from_offset:
+                            take = min(from_offset - skipped, len(chunk))
+                            skipped += take
+                            chunk = chunk[take:]
+                            if not chunk:
+                                continue
+                        if not _put(loop, queue, stop, chunk):
+                            return
             except BaseException as e:  # surface the mapped outcome to the reader
                 _put(loop, queue, stop, self._outcome(e))
                 return
@@ -353,6 +362,7 @@ class AsyncBackendProvider:
                 yield item
         finally:
             stop.set()
+            cancel.cancel()  # ends a follower blocked in a read; non-blocking
             while not queue.empty():  # unblock a pump stuck on a full queue
                 queue.get_nowait()
 

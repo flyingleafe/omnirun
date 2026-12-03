@@ -203,6 +203,9 @@ gpus = [{ type = "4090", count = 1 }]  # static declaration; probe verifies via 
 # identity = "~/.ssh/id_ed25519"
 # reconnect_hint = "run `my-login` first"  # shown when the session needs a human (default: `omnirun backends check`)
 # ssh_reconnect_cooldown_s = 300  # after a failed non-interactive reconnect, stop dialing for 300s (default 0 = off)
+# ssh_max_concurrency = 4    # commands holding a channel on the shared connection at once,
+# ssh_max_streams = 2        # and log followers (one per followed job); default unbounded
+# ssh_connect_timeout = 30   # seconds to connect + handshake on any dial (default 30)
 
 # ---- Slurm cluster reached through its login node ----
 [backends.uni]
@@ -225,6 +228,10 @@ extra_directives = ["--mail-type=FAIL"]  # raw #SBATCH lines
 #                            # session expired and needs a human (probe reasons, `submit`)
 # ssh_reconnect_cooldown_s = 300  # after a failed non-interactive reconnect, fail fast for
 #                            # 300s instead of re-dialing every poll (default 0 = off)
+# ssh_max_concurrency = 6    # commands holding a channel on the shared connection at once
+# ssh_max_streams = 3        # log followers likewise (one per running job); keep the sum
+#                            # below the login node's sshd MaxSessions (default 10)
+# ssh_connect_timeout = 30   # seconds to connect + handshake on any dial (default 30)
 
 # ---- Kaggle kernels (free GPU quota) ----
 [backends.kaggle]
@@ -404,6 +411,12 @@ certificate renewal). With an expired credential every scheduler pass would
 otherwise re-dial the login node; `ssh_reconnect_cooldown_s` makes a failed
 non-interactive reconnect suppress further dials for that long (a live session,
 an interactive `omnirun backends check`, or a successful reconnect ends it).
+Each followed running job holds a channel on that connection for its whole
+run, so log followers have a cap of their own, `ssh_max_streams` (default 3),
+beside the commands' `ssh_max_concurrency` (default 6): together they stay under
+the login node's `MaxSessions`, past which the server refuses new sessions and
+ssh falls back to fresh dials. A follower over the cap waits for a slot; the
+job's state is still polled meanwhile.
 Wait estimates are honest but rough — Slurm's own `sbatch --test-only` start
 estimate first (`test_only_estimate = false` skips it on a site whose dry-run is
 far off reality), then idle matching nodes ("likely immediate"), your own

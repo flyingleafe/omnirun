@@ -7,10 +7,14 @@ without a network.
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -211,13 +215,83 @@ def _batch_section(section: list[str]) -> str:
     return "\n".join(section) + "\n" if section else ""
 
 
+def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
+    """Signal *proc*'s process group (it leads one: ``start_new_session``), so a
+    child it spawned — an ssh ProxyJump helper (``ssh -W``) — ends with it
+    instead of outliving it as an orphan holding a connection."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+class FollowCancel:
+    """Kill switch for a follow (:meth:`Exec.stream`) read on another thread.
+
+    A pump thread blocked reading a follower that yields nothing — a quiet log,
+    or an ssh client stuck before its session ever opened — cannot see a stop
+    flag until the next line arrives, which may be never. The reader that
+    stops consuming must end the follower's process itself: ``stream_lines``
+    registers each process it spawns with the switch installed on its thread
+    (:func:`follow_cancel_scope`); :meth:`cancel` SIGKILLs their process groups
+    (non-blocking — the pump reaps on its own thread), which unblocks the read.
+    A cancelled switch also stops a follow still waiting to start."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[str]] = set()
+        self.cancelled = threading.Event()
+
+    def register(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if not self.cancelled.is_set():
+                self._procs.add(proc)
+                return
+        _signal_group(proc, signal.SIGKILL)  # cancelled before it started
+
+    def unregister(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        with self._lock:
+            procs, self._procs = list(self._procs), set()
+        for proc in procs:
+            _signal_group(proc, signal.SIGKILL)
+
+
+_FOLLOW = threading.local()
+
+
+@contextmanager
+def follow_cancel_scope(cancel: FollowCancel) -> Iterator[None]:
+    """Install *cancel* as this thread's follow kill switch for the block."""
+    previous = getattr(_FOLLOW, "cancel", None)
+    _FOLLOW.cancel = cancel
+    try:
+        yield
+    finally:
+        _FOLLOW.cancel = previous
+
+
+def current_follow_cancel() -> FollowCancel | None:
+    """The kill switch installed on this thread, if any."""
+    return getattr(_FOLLOW, "cancel", None)
+
+
 def stream_lines(argv: list[str]) -> Iterator[str]:
     """Popen `argv` and yield its stdout lines live, tearing the child down when
     the caller stops iterating (e.g. `logs -f` interrupted, or the generator is
-    closed). stderr is discarded — a follow streams a log file, not diagnostics;
-    stdin is /dev/null so a child (ssh) never grabs the caller's terminal. Both
-    `\\r` and `\\n` are stripped so a line keeps no trailing carriage return.
-    Shared by SSHExec/LocalExec so every transport streams identically."""
+    closed) or the thread's :class:`FollowCancel` fires. stderr is discarded — a
+    follow streams a log file, not diagnostics; stdin is /dev/null so a child
+    (ssh) never grabs the caller's terminal. The child leads its own process
+    group, so teardown reaches whatever it spawned (an ssh ProxyJump helper).
+    Both `\\r` and `\\n` are stripped so a line keeps no trailing carriage
+    return. Shared by SSHExec/LocalExec so every transport streams identically."""
+    cancel = current_follow_cancel()
+    if cancel is not None and cancel.cancelled.is_set():
+        return
     proc = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
@@ -225,17 +299,22 @@ def stream_lines(argv: list[str]) -> Iterator[str]:
         stdin=subprocess.DEVNULL,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
+    if cancel is not None:
+        cancel.register(proc)
     stdout = proc.stdout
     try:
         if stdout is not None:
             for line in stdout:
                 yield line.rstrip("\r\n")
     finally:
+        if cancel is not None:
+            cancel.unregister(proc)
         if proc.poll() is None:
-            proc.terminate()
+            _signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _signal_group(proc, signal.SIGKILL)
         proc.wait()

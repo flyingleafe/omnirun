@@ -181,6 +181,70 @@ def test_rc255_from_remote_command_is_not_transport_error(ex, recorder):
     assert r.returncode == 255
 
 
+@pytest.mark.parametrize(
+    "stderr, expected, not_expected",
+    [
+        # the daemon's journal, 2026-12-03: a full master, then the fallback
+        # dial's close — reported as "login expired"
+        (
+            "mux_client_request_session: session request failed: Session open refused by peer\n"
+            "Connection closed by UNKNOWN port 65535",
+            "MaxSessions",
+            "login expired",
+        ),
+        # through a ProxyJump an expired credential shows only this (c7ae209)
+        ("Connection closed by UNKNOWN port 65535", "login expired", "MaxSessions"),
+        (
+            "someone@login.site: Permission denied (publickey).",
+            "login expired",
+            "MaxSessions",
+        ),
+    ],
+)
+def test_a_refused_session_is_not_reported_as_an_expired_login(
+    recorder, cm_dir, stderr, expected, not_expected
+):
+    """A refused session means the shared connection is at the server's
+    MaxSessions: the login works, so the site's hint ("login expired — renew
+    your certificate") would send a human to fix the wrong thing. Every other
+    transport failure keeps that hint, since an expired credential behind a
+    ProxyJump looks like any closed connection."""
+    ex = SSHExec("box", control_dir=cm_dir, reconnect_hint="login expired — renew it")
+
+    def behavior(argv, kwargs):
+        if "-O" in argv:  # the master answers: heal finds it alive and retries once
+            return subprocess.CompletedProcess(argv, 0)
+        return subprocess.CompletedProcess(argv, 255, stdout="", stderr=stderr)
+
+    recorder.behavior = behavior
+    with pytest.raises(ExecError) as info:
+        ex.run("squeue")
+    assert expected in str(info.value) and not_expected not in str(info.value)
+
+
+def test_dials_are_bounded_and_the_reconnect_bound_comes_first(recorder, cm_dir):
+    """Every dial carries a connect timeout, so a fallback dial outside the
+    master fails instead of hanging for hours; the reconnect keeps its own
+    tighter bound, which must precede the general one (ssh keeps the first)."""
+    ex = SSHExec("box", control_dir=cm_dir)
+    ex.run("true")
+    assert "ConnectTimeout=30" in opt_pairs(recorder.last)
+
+    def behavior(argv, kwargs):
+        if "-O" in argv:  # the master is gone: the daemon reconnects by itself
+            return subprocess.CompletedProcess(argv, 255, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0)
+
+    recorder.behavior = behavior
+    before = len(recorder.calls)
+    ex.ensure_master(interactive=False)
+    reconnect = next(
+        a for a, _ in recorder.calls[before:] if a[-1] == "true" and "-tt" not in a
+    )
+    bounds = [a for a in reconnect if a.startswith("-oConnectTimeout=")]
+    assert bounds[0] == "-oConnectTimeout=20"
+
+
 # --- ensure_master ----------------------------------------------------------------
 
 

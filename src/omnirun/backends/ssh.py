@@ -79,6 +79,10 @@ class SshBackend(Backend):
                 # Unbounded by default; a password/2FA box behind a low sshd
                 # MaxSessions can cap concurrent channels: [backends.x] ssh_max_concurrency.
                 max_concurrency=self.config.extra("ssh_max_concurrency", None),
+                # Log followers likewise (with max_concurrency, keep the sum under
+                # MaxSessions): [backends.x] ssh_max_streams.
+                max_streams=self.config.extra("ssh_max_streams", None),
+                connect_timeout=self.config.extra("ssh_connect_timeout", 30.0),
                 reconnect_hint=self.config.reconnect_hint,
                 # Opt-in: after a failed non-interactive reconnect, stop dialing
                 # this host for N seconds (expired-credential auth storms).

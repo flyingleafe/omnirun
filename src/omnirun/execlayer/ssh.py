@@ -28,6 +28,7 @@ from omnirun.execlayer.base import (
     Exec,
     ExecError,
     ExecResult,
+    current_follow_cancel,
     shell_quote,
     stream_lines,
 )
@@ -78,6 +79,29 @@ def _op_semaphore(key: str, limit: int) -> threading.BoundedSemaphore:
         return sem
 
 
+# One bounded semaphore per (host, control-socket) for log FOLLOWERS
+# (``stream``). A follower holds its channel for the life of the job, so it
+# cannot share the op budget above (it would starve the scheduler), but
+# followers still count against the server's per-connection `MaxSessions`.
+# Uncapped, a daemon following more running jobs than MaxSessions allows gets
+# "Session open refused by peer" on new sessions, and OpenSSH then falls back to
+# fresh unmultiplexed dials (journal of 2026-12-03: 25 followers on one
+# Isambard master, 24 clients stuck in fallback dials, all op slots held). With
+# the op cap, followers + ops stay under MaxSessions; a follower waiting for a
+# slot holds no session, and the engine's silence ladder covers its job.
+_STREAM_SEMAPHORES: dict[str, threading.BoundedSemaphore] = {}
+_STREAM_SEMAPHORES_GUARD = threading.Lock()
+
+
+def _stream_semaphore(key: str, limit: int) -> threading.BoundedSemaphore:
+    with _STREAM_SEMAPHORES_GUARD:
+        sem = _STREAM_SEMAPHORES.get(key)
+        if sem is None:
+            sem = threading.BoundedSemaphore(limit)
+            _STREAM_SEMAPHORES[key] = sem
+        return sem
+
+
 # Opt-in reconnect cooldown per (host, control-socket) — the SAME key as the
 # master lock, so every SSHExec riding one ControlMaster shares it. After a
 # non-interactive (re)connect fails, nothing else would stop the next scheduler
@@ -109,6 +133,14 @@ DEAD_SOCKET_PATTERNS = (
 
 RECONNECT_HINT = "run `omnirun backends check` to (re)connect"
 
+# A refused session means the shared connection is full (the server's sshd
+# MaxSessions), not that the login expired — the one transport failure whose
+# stderr names its cause unambiguously. See SSHExec._hint_for.
+SESSION_REFUSED_HINT = (
+    "the server refused another session on the shared connection (its sshd "
+    "MaxSessions); lower [backends.x] ssh_max_concurrency / ssh_max_streams"
+)
+
 
 def _text(v: str | bytes | None) -> str:
     if v is None:
@@ -135,6 +167,8 @@ class SSHExec(Exec):
         batch_mode: bool = True,
         control_persist: str = "10m",
         max_concurrency: int | None = None,
+        max_streams: int | None = None,
+        connect_timeout: float | None = 30.0,
         reconnect_hint: str | None = None,
         reconnect_cooldown_s: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
@@ -163,6 +197,15 @@ class SSHExec(Exec):
         # the one authenticated connection instead of overflowing to fresh dials
         # that cannot re-auth on a password/2FA host. See _OP_SEMAPHORES.
         self.max_concurrency = max_concurrency
+        # Cap on log followers (``stream``) holding a channel on the shared
+        # master AT ONCE (None = unbounded); with max_concurrency, keep the sum
+        # below MaxSessions. See _STREAM_SEMAPHORES.
+        self.max_streams = max_streams
+        # Bound on connecting + the protocol handshake of every dial (None = the
+        # system TCP timeout). A dial outside the master — a fallback after a
+        # refused session — must fail, not hang: unbounded, such dials held op
+        # slots and followers for hours to days.
+        self.connect_timeout = connect_timeout
         # Wall-clock budget for a daemon's non-interactive auto-reconnect (a stuck
         # auth prompt can never exceed this; the backend degrades to unfit instead).
         self._auto_reconnect_timeout_s = 45.0
@@ -178,6 +221,18 @@ class SSHExec(Exec):
 
     def _hint(self) -> str:
         return self.reconnect_hint or RECONNECT_HINT
+
+    def _hint_for(self, stderr: str) -> str:
+        """What to do about this transport failure. A refused session means
+        the shared connection is full, not that the login expired, so it does
+        not get the site's reconnect hint ("login expired …"). Every other
+        failure does: through a ProxyJump with ControlPersist, OpenSSH sends
+        the jump hop's stderr to /dev/null, so an expired credential shows only
+        "Connection closed by UNKNOWN port 65535" and cannot be told apart
+        from other failures (c7ae209)."""
+        if "session open refused" in (stderr or "").lower():
+            return SESSION_REFUSED_HINT
+        return self._hint()
 
     # --- reconnect cooldown ------------------------------------------------
 
@@ -243,6 +298,25 @@ class SSHExec(Exec):
         finally:
             sem.release()
 
+    def _acquire_stream_slot(self) -> bool:
+        """Take one follower slot on the shared master (always True when
+        uncapped). Waits without holding a session; returns False, without a
+        slot, once the thread's :class:`FollowCancel` fires — the reader is gone,
+        so the follow must not start."""
+        if self.max_streams is None or self.max_streams <= 0:
+            return True
+        sem = _stream_semaphore(self._master_key(), self.max_streams)
+        cancel = current_follow_cancel()
+        while not sem.acquire(timeout=1.0):
+            if cancel is not None and cancel.cancelled.is_set():
+                return False
+        return True
+
+    def _release_stream_slot(self) -> None:
+        if self.max_streams is None or self.max_streams <= 0:
+            return
+        _stream_semaphore(self._master_key(), self.max_streams).release()
+
     def _master_key(self) -> str:
         """Identity of the shared ControlMaster socket (host+port+socket dir) — the
         key every SSHExec to the same target serializes its (re)auth on."""
@@ -282,6 +356,8 @@ class SSHExec(Exec):
         if self.identity:
             opts += ["-i", self.identity]
         opts += self.extra_opts
+        if self.connect_timeout is not None:
+            opts.append(f"-oConnectTimeout={self.connect_timeout:g}")
         return opts
 
     def _batch_ssh_argv(self) -> list[str]:
@@ -343,8 +419,10 @@ class SSHExec(Exec):
                 proc = subprocess.run(
                     [
                         *self.ssh_command,
-                        *self._ssh_opts(),
+                        # first, so it wins over _ssh_opts' general bound (ssh
+                        # keeps the first value of an option it is given)
                         "-oConnectTimeout=20",
+                        *self._ssh_opts(),
                         self.target,
                         "true",
                     ],
@@ -445,7 +523,7 @@ class SSHExec(Exec):
                 last = (proc.stderr.strip().splitlines() or ["ssh failed"])[-1]
                 raise ExecError(
                     f"ssh connection to {self.target} is down ({last.strip()}) — "
-                    f"{self._hint()}",
+                    f"{self._hint_for(proc.stderr)}",
                     result,
                 )
             break
@@ -483,7 +561,12 @@ class SSHExec(Exec):
             "-lc" if self.login_shell else "-c",
             shell_quote(command),
         ]
-        yield from stream_lines(argv)
+        if not self._acquire_stream_slot():
+            return  # the reader left while this follow waited for a slot
+        try:
+            yield from stream_lines(argv)
+        finally:
+            self._release_stream_slot()
 
     @staticmethod
     def _transport_failed(stderr: str) -> bool:
@@ -560,6 +643,8 @@ class SSHExec(Exec):
         if self.identity:
             opts += ["-i", self.identity]
         opts += self.extra_opts
+        if self.connect_timeout is not None:
+            opts.append(f"-oConnectTimeout={self.connect_timeout:g}")
         return opts
 
     def _transfer(self, argv: list[str], what: str) -> None:
@@ -571,7 +656,7 @@ class SSHExec(Exec):
             stderr = proc.stderr.strip()
             msg = f"transfer failed ({what}): {stderr[-500:]}"
             if self._transport_failed(stderr):
-                msg += f" — {self._hint()}"
+                msg += f" — {self._hint_for(stderr)}"
             raise ExecError(msg, ExecResult(proc.returncode, proc.stdout, proc.stderr))
 
     # --- git integration -----------------------------------------------------

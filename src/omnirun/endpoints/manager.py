@@ -111,6 +111,8 @@ class EndpointManager:
         batch_mode: bool = True,
         control_persist: str = "10m",
         max_concurrency: int | None = None,
+        max_streams: int | None = None,
+        connect_timeout: float | None = 30.0,
         reconnect_hint: str | None = None,
         reconnect_cooldown_s: float = 0.0,
     ) -> SSHExec:
@@ -136,6 +138,8 @@ class EndpointManager:
             batch_mode,
             control_persist,
             max_concurrency,
+            max_streams,
+            connect_timeout,
             reconnect_hint,
             reconnect_cooldown_s,
         )
@@ -154,6 +158,8 @@ class EndpointManager:
                     batch_mode=batch_mode,
                     control_persist=control_persist,
                     max_concurrency=max_concurrency,
+                    max_streams=max_streams,
+                    connect_timeout=connect_timeout,
                     reconnect_hint=reconnect_hint,
                     reconnect_cooldown_s=reconnect_cooldown_s,
                     clock=self._clock,
